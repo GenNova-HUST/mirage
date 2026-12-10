@@ -1,0 +1,120 @@
+% 写作原则：PDF 用积极、直接的口吻叙事，不准过度防御。
+% Fletcher 提供意图；除非明确要求 literally，须先润色、组织，再转译到画布。
+% 审计式技术限定保留在源码注释；用准确的主张讲清发现，不用免责声明淹没内容。
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage{amsmath,booktabs,tikz,xeCJK}
+\IfFontExistsTF{Hiragino Sans GB}{\setCJKsansfont{Hiragino Sans GB}}{\setCJKsansfont{Noto Sans CJK SC}}
+\usefonttheme{professionalfonts}
+\definecolor{ink}{HTML}{192E3C}\definecolor{sea}{HTML}{006B65}\definecolor{rust}{HTML}{A34126}
+\setbeamercolor{normal text}{fg=ink,bg=white}\setbeamercolor{frametitle}{fg=ink}
+\setbeamertemplate{navigation symbols}{}\setbeamersize{text margin left=9mm,text margin right=9mm}
+\hypersetup{pdftitle={Mirage 共读：算子边界是给谁用的？}}
+\newcommand{\tagline}{项目地图}
+\newcommand{\parttag}[1]{\renewcommand{\tagline}{#1}}
+\setbeamertemplate{footline}{\hspace{9mm}\color{sea}\scriptsize GenNova / 系统论文共读\hfill\tagline\hspace{4mm}\insertframenumber\hspace{9mm}\vspace{3mm}}
+\setbeamertemplate{frametitle}{\vspace{3mm}\color{sea}\scriptsize\insertframesubtitle\par\vspace{1mm}\color{ink}\Large\insertframetitle\par}
+\newcommand{\key}[1]{\textcolor{sea}{\bfseries #1}}
+\newcommand{\roww}[2]{\noindent\begin{minipage}[t]{.20\linewidth}\key{#1}\end{minipage}\hfill\begin{minipage}[t]{.77\linewidth}#2\end{minipage}\par\medskip}
+\newcommand{\pA}{https://www.usenix.org/system/files/osdi25-wu-mengdi.pdf}
+\newcommand{\pB}{https://www.usenix.org/system/files/osdi26-cheng.pdf}
+\newcommand{\refa}[1]{\vfill{\scriptsize\color{sea}\href{\pA}{Wu et al. / OSDI 2025}\quad #1}\par}
+\newcommand{\refb}[1]{\vfill{\scriptsize\color{sea}\href{\pB}{Cheng et al. / OSDI 2026}\quad #1}\par}
+\begin{document}
+\begin{frame}
+\key{MIRAGE PROJECT}\par\bigskip
+{\huge 算子边界是给谁用的？}\par\bigskip
+写模型时，我们用算子说清楚数学。到了 GPU 上，这些边界还该不该决定\key{怎么算}、\key{什么时候能接着算}？\par\bigskip
+\roww{01 / Mirage}{在等价程序中搜索：连公式和中间结果的去向一起改。}
+\roww{02 / MPK}{把模型拆成任务：让一块数据就绪，而不是让一整个算子结束，成为后继开工的条件。}
+\end{frame}
+\parttag{01 / Mirage}
+\begin{frame}{三个矩阵乘，一定要有三个矩阵乘的边界吗？}{What's the problem? / 从一个 LoRA 层入手}
+给线性层加一个低秩分支。按论文的列向量记法，先算 $AX$，再把两个分支的结果相加：
+\[
+  Y=\underbrace{WX}_{\text{原权重}} + \underbrace{B(AX)}_{\text{低秩修正}} .
+\]
+\roww{图级改写}{可用的 kernel 若已固定，换图只能从现有实现里挑。}
+\roww{单核调优}{若只调每个矩阵乘的分块，三个乘法依然是三个乘法。}
+\key{想找的候选可能同时改变公式、分块和 kernel 边界。}
+\refa{§2、§8.2，图 9；代码示例用行向量，乘法次序相反。}
+\end{frame}
+\begin{frame}{把“两路相加”变成一次沿拼接维度的归约}{Design and Implementation / 把图 9 展开算一遍}
+\[
+ U=AX,\qquad Y=\begin{bmatrix}W&B\end{bmatrix}
+ \begin{bmatrix}X\\U\end{bmatrix}
+ =WX+BU .
+\]
+左边那块乘 $X$，右边那块乘 $U$。矩阵乘本来就要沿内维求和，于是两条支路的加法可以由同一次归约完成。\par\bigskip
+\roww{数学上}{仍须先得到所需的 $AX$；不是消掉了低秩分支的算术。}
+\roww{硬件上}{图 9 用两个 block 级矩阵乘组织成一个 kernel。拼接靠共享内存中的偏移表示，不另起 kernel 搬两份矩阵。}
+\refa{图 9(b)：块矩阵恒等式与实现要一起读。}
+\end{frame}
+\begin{frame}{为什么编译器能“想得到”这种实现？}{Design and Implementation / $\mu$Graph 把三层决策写在一张嵌套图里}
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,every node/.style={anchor=west,font=\small}]
+\fill[ink!8] (0,0) rectangle (12.8,3.05);
+\fill[sea!13] (.4,.2) rectangle (12.4,2.13);
+\fill[white] (.8,.37) rectangle (12,1.16);
+\node at (.25,2.57){\key{Kernel 图}\quad 哪些中间张量要经过设备内存？};
+\node at (.67,1.68){\key{Block 图}\quad 每个线程块读哪片、沿哪维循环、在共享内存留什么？};
+\node at (1.05,.77){\key{Thread 图}\quad 线程如何在寄存器里组合标量运算？};
+\end{tikzpicture}
+\end{center}
+图里的一个节点可以由下一层的图定义。这样，“合并两次乘法的输出”就不只是代数等式：候选还说明哪个块存、哪个线程读。
+\refa{§3，图 2–4；图中存储指同层算子之间传递的中间值。}
+\end{frame}
+\begin{frame}{搜索不靠穷举所有 CUDA，也不靠运气判等}{Design and Implementation / 三道不同的问题}
+\roww{还值得搜吗？}{把部分程序概括成抽象表达式。若在选定公理下，它连目标的子表达式都构不成，就剪掉这个前缀。}
+\roww{算的是它吗？}{对完整候选，在两个有限域内做随机等价测试。对论文定义的 LAX 类可界定误收概率；浮点溢出、舍入等另做数值测试。}
+\roww{真的更快吗？}{再优化布局、执行次序与内存复用，测候选的实际代价。等价性本身不告诉我们哪张图最快。}
+\key{“最优”有边界：搜索预算、允许的图和公理都限制能找到什么。}
+\refa{§4–6，定理 1 与定理 3 回答不同问题。}
+\end{frame}
+\begin{frame}{表 5 比加速比更能说明：这条搜索路线可行吗？}{Evaluation / 分开看搜索成本、子图和整模型}
+\roww{搜索时间}{RMSNorm，单个 block 图上限为 7 个算子。保留抽象剪枝：\key{22 秒}；关闭它：\textcolor{rust}{超过 10 小时}。这是生成候选的时间。}
+\roww{子图收益}{LoRA 的图 9 实现，在论文所测配置上比对照快 \key{$1.1$–$2.4\times$}。这个数回答的是低秩子图，不是完整模型。}
+\roww{整模型收益}{图 11 把生成的 kernel 接回 PyTorch。GPT-3-7B-LoRA 在 batch 1 为 $1.2\times$，到 batch 16 为 $0.9\times$，反而略慢。}
+\key{编译时值得搜、局部值得用、整网值得换，是三个判断。}
+\refa{§8.2–8.4，图 9、图 11、表 5；数字均为作者报告。}
+\end{frame}
+\parttag{02 / MPK}
+\begin{frame}{矩阵乘还没收尾，归约能不能先发第一块？}{What's the problem? / 张量并行推理里的一个等待}
+假设每张卡都把局部输出分成两片。为第 0 片做跨卡归约，不需要任何一张卡的第 1 片。\par\medskip
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,box/.style={draw=sea,rounded corners,minimum width=2.6cm,minimum height=.59cm,font=\small},resultnode/.style={box,fill=sea!12}]
+\node[box] (a) at (1,1){卡 A / 片 0};\node[box] (b) at (1,0){卡 B / 片 0};
+\node[box] (c) at (5,1){卡 A / 片 1};\node[box] (d) at (5,0){卡 B / 片 1};
+\node[resultnode] (r) at (1,-1.25){归约 / 片 0};\node[resultnode] (s) at (5,-1.25){归约 / 片 1};
+\draw[->] (b)--(r);\draw[->] (d)--(s);\draw[->] (a.west) -- ++(-.25,0) |- (r.west);\draw[->] (c.east) -- ++(.25,0) |- (s.east);
+\node[anchor=west,text width=4.1cm,font=\small] at (7.05,0){箭头只连真正要读的数据。若在整次矩阵乘后设栅栏，左边就多等了右边。};
+\end{tikzpicture}
+\end{center}
+\refb{§1、§4；这是依赖示意，不是实测时间线。}
+\end{frame}
+\begin{frame}{合成一个大 kernel 只是容器，关键是里面怎么接力}{Related Works → Design and Implementation / 从算子边到数据依赖}
+\roww{CUDA Graphs}{减少主机反复提交的代价。若录制的仍是整矩阵乘接整归约，重放不会自动把这条边拆成两片。}
+\roww{MPK 编译器}{把算子拆成一个 SM 可执行的任务，按生产写区与消费读区是否相交连事件，形成 tGraph。前驱或后继集合相同的事件可以合并。}
+\roww{常驻运行时}{worker 完成任务后通知事件；前驱到齐，scheduler 才能放行后继。也可预先入队，由 worker 到点等事件。\key{入队不等于可读。}}
+\refb{§3–5，图 5 看建图，图 7–8 看执行。实验配置留出 4 个 SM 给调度。}
+\end{frame}
+\begin{frame}{把等待改粗，但不拆掉 megakernel，会怎样？}{Evaluation / 同一个系统里关闭重叠，比数 launch 更有说服力}
+\roww{对照怎么做}{Qwen3-1.7B，4 张 H100，张量并行。两组都用 MPK；对照组用一个事件让 collective 等前序计算整体完成。}
+\roww{图 13 的回答}{最大 batch 从 1 到 16，细粒度组的每轮延迟加速比约 \key{$1.1\times$}。两组都有大 kernel，差异不能只归因于少 launch。}
+\roww{放回整系统}{图 9 是离线批推理，输入 64、输出 1024 token。batch 1 对比 vLLM / SGLang 的端到端吞吐为 \key{$1.0$–$1.7\times$}；不是在线请求的尾延迟。}
+\refb{§6.2–6.3、§6.6；不要把两组实验的比值相乘。}
+\end{frame}
+\parttag{03 / 对着源码读}
+\begin{frame}{盯住 64 个特征：到底是谁在等谁？}{Code reading / 默认分支里的一条静态路径，不是论文的动态派发实验}
+\roww{生产者}{GLM dense MLP 把 64 个 gate 和对应的 64 个 up 放进同一片。GEMM 对这片写入部分和，再为\key{该片}的计数器加一。}
+\roww{消费者}{默认 $F=64$ 时，激活任务 0 等第 0 片计数达到阈值，再计算 $h_{0:64}=\mathrm{SiLU}(g_{0:64})\odot u_{0:64}$。它不读第 1 片。}
+\roww{反过来想}{若第 0 片还差一个 K 分片，第 1 片先齐也不能替它放行；若第 0 片先齐，静态队列何时轮到这个任务，才决定它何时真跑。}
+\vfill{\scriptsize\color{sea}上游 12b0502：dense\_mlp.py → scaled\_gemm\_tile.cuh → silu\_and\_mul.cuh；源码路径见同目录索引。}
+\end{frame}
+\begin{frame}{把两篇论文带回同一个问题}{Discussion / 什么是数学约束，什么是实现选的边界？}
+\roww{Mirage}{输入输出不变，换掉中间表达式和存储位置。检验：块矩阵乘展开后，能否回到原来的 $WX+B(AX)$？}
+\roww{MPK}{生产者必须写完消费者要读的那片，但不一定要写完整个张量。检验：给图中的每一条等待边，都找一个具体读区。}
+\bigskip
+\key{一起读的下一问}\par
+如果把激活任务从 64 个特征改成 128 个，它要等几片？少派发一个任务，与晚一点开工，哪边更值？前一问看代码；后一问要看时间线。
+\end{frame}
+\end{document}

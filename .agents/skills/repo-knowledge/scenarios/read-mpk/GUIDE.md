@@ -11,4 +11,4 @@
 
 在仓库根目录执行 `python3 -B tests/python/test_static_twoshot_order.py`。上述版本在 CPU 上输出 `21 checks OK`，不需要编译 CUDA。关键反例：每张模拟 GPU 单独看都能执行，但调换一张卡上两个 reader 的顺序，two-shot 的跨卡等待就构成环；去掉对应的 two-shot 等待，这个反例不再被判成环。这是对**计划检查器**的观测，不是实卡死锁复现，更不是性能数据。
 
-下一步只取上面 dense MLP 的一条 producer–consumer 边：选定 token 数、TP 和具体 tile，画出 producer 写哪块、consumer 读哪块、靠哪个计数器放行。先判明消费者是否必须等待整层；只有确认了局部就绪的机制，再用设备 trace 判定是否真的重叠。不要把可能的并行性当作已测加速。
+现在可以直接沿[共读讲义第 10 页的源码索引](../../../../../docs/paper-reading/README.md)复查局部就绪：默认 64-feature SiLU 特例只轮询一个 128 列 gate/up 块的计数器；不要把“只等一个块”误读成“只等一个生产者”，K 分片都须到齐。用时间线检验实际重叠前，还要核对所选网格和 SM 队列次序。

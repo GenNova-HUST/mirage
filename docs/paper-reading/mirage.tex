@@ -88,4 +88,27 @@
 \roww{改切分映射}{保持两层的数学完全不变，只把同维写端从 4 片改成 3 片。事件从两组变成一组；改变的是等待，而不是任务里的乘法。}
 \bigskip\key{读源码时分别找：谁提出候选，谁证明可以做，谁发射代码，谁测出值得做。}
 \end{frame}
+
+\parttag{专题 / FlashAttention}
+\begin{frame}{为什么搜索会走到“分块算 attention”？}{Claim audit / 从输入图到一个已保存的 GQA 候选}
+对一行 query，所有位置共享同一分母。把除法挪到最后，序列的每一块 $B$ 都可以先贡献两项：
+\[
+  n_B=\sum_{j\in B} e^{s_j}v_j,\qquad
+  d_B=\sum_{j\in B} e^{s_j},\qquad
+  o=\frac{\sum_B n_B}{\sum_B d_B}.
+\]
+\roww{实际候选}{batch 1 存档的第 9 项：第一阶段每次处理 $16\times128$ 个分数，局部累积分子和分母；第二阶段合并 8 份部分结果再除。不写回完整分数矩阵。}
+\roww{先验在哪}{attention 配置允许两张 block 图、增加一种部分归约，并给定网格与分片候选。系统仍需找到能组合出正确结果的图。}
+\refa{§8.2；gqa\_bs1.json[8] 是可查的 split-KV 候选，不是最快配置的证明。}
+\end{frame}
+\begin{frame}{分子分母会溢出：稳定的在线更新是谁写的？}{Claim audit / 搜索得到的计算结构，与后端加入的数值算法}
+若一个新块使行最大值从 $m$ 升到 $m'$，旧累积量是按旧尺度存的。要接着加，先用同一因子换尺度：
+\[
+  (n,d)_{\rm old}\ \longleftarrow\ e^{m-m'}(n,d)_{\rm old}.
+\]
+\roww{源码分界}{后端有一个显式开关：匹配“乘法→指数→求和／乘 V 再累积”的分叉，插入最大值、减最大值和两路重缩放。参考示例单独打开该开关。}
+\roww{怎样读 claim}{候选存档支持“可找到 Flash 系列的分块、不落完整注意力矩阵的数据流”；它不是“从零搜出稳定 softmax 递推”的证据。}
+\vfill{\scriptsize\color{sea}\href{https://github.com/mirage-project/mirage/issues/210}{上游设计讨论 \#210}\quad
+\href{https://github.com/mirage-project/mirage/pull/220}{后端实现 PR \#220}\quad 两个来源可直接点击。}
+\end{frame}
 \end{document}

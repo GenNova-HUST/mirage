@@ -8,7 +8,7 @@
 \definecolor{ink}{HTML}{192E3C}\definecolor{sea}{HTML}{006B65}\definecolor{rust}{HTML}{A34126}
 \setbeamercolor{normal text}{fg=ink,bg=white}\setbeamercolor{frametitle}{fg=ink}
 \setbeamertemplate{navigation symbols}{}\setbeamersize{text margin left=9mm,text margin right=9mm}
-\hypersetup{pdftitle={Mirage 共读：算子边界是给谁用的？}}
+\hypersetup{pdftitle={Mirage 共读：从依赖图到融合代码}}
 \newcommand{\tagline}{项目地图}
 \newcommand{\parttag}[1]{\renewcommand{\tagline}{#1}}
 \setbeamertemplate{footline}{\hspace{9mm}\color{sea}\scriptsize GenNova / 系统论文共读\hfill\tagline\hspace{4mm}\insertframenumber\hspace{9mm}\vspace{3mm}}
@@ -21,100 +21,71 @@
 \newcommand{\refb}[1]{\vfill{\scriptsize\color{sea}\href{\pB}{Cheng et al. / OSDI 2026}\quad #1}\par}
 \begin{document}
 \begin{frame}
-\key{MIRAGE PROJECT}\par\bigskip
-{\huge 算子边界是给谁用的？}\par\bigskip
-写模型时，我们用算子说清楚数学。到了 GPU 上，这些边界还该不该决定\key{怎么算}、\key{什么时候能接着算}？\par\bigskip
-\roww{01 / Mirage}{在等价程序中搜索：连公式和中间结果的去向一起改。}
-\roww{02 / MPK}{把模型拆成任务：让一块数据就绪，而不是让一整个算子结束，成为后继开工的条件。}
+\key{MIRAGE PROJECT / 编译器共读}\par\bigskip
+{\huge 从依赖图到融合代码}\par\bigskip
+给系统一张算子图，还要给它哪些知识，它才写得出一个快的 kernel？\par\bigskip
+\roww{Mirage}{读一份搜索存档：哪些组合是人给的，哪张等价图是搜出来的？再看生成器如何把图写成 CUDA。}
+\roww{MPK}{读一次任务编译：从张量读写窗口推出等待边，最后分别生成设备代码和任务表。}
 \end{frame}
-\parttag{01 / Mirage}
-\begin{frame}{三个矩阵乘，一定要有三个矩阵乘的边界吗？}{What's the problem? / 从一个 LoRA 层入手}
-给线性层加一个低秩分支。按论文的列向量记法，先算 $AX$，再把两个分支的结果相加：
-\[
-  Y=\underbrace{WX}_{\text{原权重}} + \underbrace{B(AX)}_{\text{低秩修正}} .
-\]
-\roww{图级改写}{可用的 kernel 若已固定，换图只能从现有实现里挑。}
-\roww{单核调优}{若只调每个矩阵乘的分块，三个乘法依然是三个乘法。}
-\key{想找的候选可能同时改变公式、分块和 kernel 边界。}
-\refa{§2、§8.2，图 9；代码示例用行向量，乘法次序相反。}
+\parttag{01 / 搜索等价实现}
+\begin{frame}{LoRA 的拼接技巧，到底是谁想到的？}{Source reading / 别从优化结果反推算法}
+\roww{入口给了提示}{示例调用 \texttt{superoptimize(config="lora")}。这个配置显式打开 concat-matmul 变换；搜索器把它当作一个可选动作。}
+\roww{动作由人定义}{给定四个输入，构造器尝试沿末维拼第一对、沿倒数第二维拼另一对，再做乘法。形状不合法就撤回。\key{拼哪两维不是搜索器发明的。}}
+\roww{候选图可查}{仓库的 LoRA 存档里，原图是三个矩阵乘加一个加法；另两张图各含一个自定义 kernel，内部是乘法、两次拼接、再乘法。存档没有选定赢家。}
+\refa{对照图 9；源码入口：search\_c.cc、op\_utils.cc；产物：demo/checkpoint\_lora.json。}
 \end{frame}
-\begin{frame}{把“两路相加”变成一次沿拼接维度的归约}{Design and Implementation / 把图 9 展开算一遍}
-\[
- U=AX,\qquad Y=\begin{bmatrix}W&B\end{bmatrix}
- \begin{bmatrix}X\\U\end{bmatrix}
- =WX+BU .
-\]
-左边那块乘 $X$，右边那块乘 $U$。矩阵乘本来就要沿内维求和，于是两条支路的加法可以由同一次归约完成。\par\bigskip
-\roww{数学上}{仍须先得到所需的 $AX$；不是消掉了低秩分支的算术。}
-\roww{硬件上}{图 9 用两个 block 级矩阵乘组织成一个 kernel。拼接靠共享内存中的偏移表示，不另起 kernel 搬两份矩阵。}
-\refa{图 9(b)：块矩阵恒等式与实现要一起读。}
+\begin{frame}{给的是一个动作，不是一份最终程序}{Design and Implementation / 搜索循环怎样做决定}
+\roww{起点}{从源图取得输入形状、类型、步幅与目标输出表达式。重建候选图时，不必保留原图的中间节点。}
+\roww{扩展}{从已有张量中选操作数，试加允许的运算；也可开一个 block 子图，枚举网格、输入分片映射、循环维与范围。映射决定各块能看到哪些数据。}
+\roww{淘汰与选优}{不合法的形状、不能构成目标子表达式的前缀先丢掉；对完整候选检查输出等价。CUDA 路径编译候选、预热、计时，按耗时选。}
+\key{剪枝判断“还值不值得搜”，验等判断“是不是同一函数”，计时才判断“快不快”。}
+\refa{§4–6；见 generate\_next\_operator 与 KNGraph.superoptimize 的未命中缓存路径。}
 \end{frame}
-\begin{frame}{为什么编译器能“想得到”这种实现？}{Design and Implementation / $\mu$Graph 把三层决策写在一张嵌套图里}
+\begin{frame}{一条 use–def 边怎样改变生成的代码？}{Code generation / 跟踪普通 CUDA 后端中的一条 block 级规则}
+设候选 block 图中有 $z=x+y$、$o=\mathrm{SiLU}(z)$。后端按张量 ID 数每个中间值的消费者，再沿生产者关系建立融合链。\par\medskip
+\roww{只有一个读者}{若满足该规则，ADD 成为链头，SiLU 成为它的写回步骤。发射器为二元运算选出如下尾处理类型（省略命名空间）：}
+\begin{center}\texttt{EpilogueSILU<T, EpilogueStore<T>>}\end{center}
+\roww{再加一个读者}{若另一支也读 $z$，使用数从 1 变成 2，这条规则就不再把 SiLU 折进 ADD。\key{不折叠这条链，并不意味着必须另起一个 GPU kernel。}}
+\refa{按 resolve\_tb\_fusion.cc、transpiler\_tb.cc、epilogues.h 推演；不是一次编译输出。}
+\end{frame}
+\begin{frame}{生成的不是一串孤立算子，而是一段有存储位置的程序}{Design and Implementation / 从候选 block 图到可运行代码}
+\roww{安排数据}{后端选择张量布局，排好块内运算与同步点，按中间值的生存期规划共享内存。图上有一条边，并不意味着中间值必须写回显存。}
+\roww{写出 CUDA}{以 ADD 链为例：生成输入、输出布局，实例化带尾处理类型的 ElementBinaryKernel，传入张量指针和线程编号。尾处理先算 SiLU，再把最终值写到目标位置。}
+\roww{人写的部分}{基础算术、搬运和存储模板在运行时库里；编译器生成的是模板选择、组合、参数和调用次序，不是在搜索 CUDA 源码字符串。}
+\refa{编译器开发文档 docs/transpiler/transpiler.md；不同架构有各自发射路径。}
+\end{frame}
+\parttag{02 / 生成跨任务依赖}
+\begin{frame}{换到 MPK：先问这次读的是谁写的}{Dependency analysis / 跟踪 PersistentKernel 的事件路径}
+输入不是任意 CUDA 指针程序。任务接口声明读写张量、网格和网格轴到张量维的映射；编译器据此建图。\par\medskip
+\roww{读区找写者}{按底层存储归组，把读窗口当作尚未覆盖区域，从最近写者向前找。有交集就连边，扣掉已覆盖区域，再找更早的写者。}
+\roww{为什么要倒序}{A 写 $[0,8)$，B 随后覆写 $[0,4)$。现在 C 只读 $[0,4)$，这次读应连 B；若读整段，就要 B 的左半和 A 的右半。仅比较张量名做不到。}
+\roww{精度边界}{能判定不相交就不连边；对共享存储但窗口不一致的 view 边，当前实现会保守地退回整条边的栅栏。}
+\refb{§4 的生产/消费区域；对应实现 build\_annotated\_graph。半开区间为源码规则示意。}
+\end{frame}
+\begin{frame}{从“有依赖”到“等几个任务”}{Dependency analysis / 沿同一维均匀分片的一条普通链}
 \begin{center}
-\begin{tikzpicture}[x=1cm,y=1cm,every node/.style={anchor=west,font=\small}]
-\fill[ink!8] (0,0) rectangle (12.8,3.05);
-\fill[sea!13] (.4,.2) rectangle (12.4,2.13);
-\fill[white] (.8,.37) rectangle (12,1.16);
-\node at (.25,2.57){\key{Kernel 图}\quad 哪些中间张量要经过设备内存？};
-\node at (.67,1.68){\key{Block 图}\quad 每个线程块读哪片、沿哪维循环、在共享内存留什么？};
-\node at (1.05,.77){\key{Thread 图}\quad 线程如何在寄存器里组合标量运算？};
+\begin{tikzpicture}[x=.75cm,y=.82cm,every node/.style={font=\small}]
+\foreach \x in {0,1,2,3}{\draw[fill=ink!8] (\x*2,1.3) rectangle ++(2,.7);\node at (\x*2+1,1.65){$P_{\x}$};}
+\foreach \x in {0,1}{\draw[fill=sea!15] (\x*4,-.65) rectangle ++(4,.7);\node at (\x*4+2,-.3){$C_{\x}$};\node[sea] at (\x*4+2,.65){$e_{\x}$};\draw[->] (\x*4+2,.40)--(\x*4+2,.08);}
+\foreach \x in {0,1,2,3}{\draw[->] (\x*2+1,1.28)--({int(\x/2)*4+2},.89);}
+\node[anchor=west,text width=4.5cm] at (9,.7){写端切 4 片，读端切 2 片。沿同一轴的公共分组数为 $\gcd(4,2)=2$。};
 \end{tikzpicture}
 \end{center}
-图里的一个节点可以由下一层的图定义。这样，“合并两次乘法的输出”就不只是代数等式：候选还说明哪个块存、哪个线程读。
-\refa{§3，图 2–4；图中存储指同层算子之间传递的中间值。}
+\roww{发射事件表}{$P_0,P_1$ 触发 $e_0$；阈值为 2，到齐即可放行 $C_0$，无需等另外两片。另一半同理。}
+\key{改成写 3 片、读 2 片：GCD 为 1，这种分组会退成一道栅栏，而不是精确列举所有相交对。}
+\refb{源码推演，单卡、规则网格、非 view、无分叉；见 annotated\_graph.cc 和 runtime.cc。}
 \end{frame}
-\begin{frame}{搜索不靠穷举所有 CUDA，也不靠运气判等}{Design and Implementation / 三道不同的问题}
-\roww{还值得搜吗？}{把部分程序概括成抽象表达式。若在选定公理下，它连目标的子表达式都构不成，就剪掉这个前缀。}
-\roww{算的是它吗？}{对完整候选，在两个有限域内做随机等价测试。对论文定义的 LAX 类可界定误收概率；浮点溢出、舍入等另做数值测试。}
-\roww{真的更快吗？}{再优化布局、执行次序与内存复用，测候选的实际代价。等价性本身不告诉我们哪张图最快。}
-\key{“最优”有边界：搜索预算、允许的图和公理都限制能找到什么。}
-\refa{§4–6，定理 1 与定理 3 回答不同问题。}
+\begin{frame}{打开编译产物：任务体和任务图不是一回事}{Code generation / 一条可核实的 RMSNorm＋Linear 路径}
+\roww{谁决定融合？}{调用方用了 rmsnorm\_linear\_layer，接口直接注册名为 rmsnorm\_linear 的任务。\key{这一入口没有从两个普通节点搜索出融合。}}
+\roww{CUDA 里有啥？}{注册器从张量取批大小、输出宽度、归约宽度和步幅，生成对预写 norm\_linear\_task\_impl 的模板调用，并绑定输入输出指针。}
+\roww{JSON 里有啥？}{记录任务类型和变体、输入输出位置、触发事件、事件阈值与后继任务区间。运行时按表放行，编译器不必为每条边发一段不同的轮询代码。}
+\refb{论文 §4 也讨论任务内部的 superoptimization；此处只描述所追踪的注册路径。}
 \end{frame}
-\begin{frame}{表 5 比加速比更能说明：这条搜索路线可行吗？}{Evaluation / 分开看搜索成本、子图和整模型}
-\roww{搜索时间}{RMSNorm，单个 block 图上限为 7 个算子。保留抽象剪枝：\key{22 秒}；关闭它：\textcolor{rust}{超过 10 小时}。这是生成候选的时间。}
-\roww{子图收益}{LoRA 的图 9 实现，在论文所测配置上比对照快 \key{$1.1$–$2.4\times$}。这个数回答的是低秩子图，不是完整模型。}
-\roww{整模型收益}{图 11 把生成的 kernel 接回 PyTorch。GPT-3-7B-LoRA 在 batch 1 为 $1.2\times$，到 batch 16 为 $0.9\times$，反而略慢。}
-\key{编译时值得搜、局部值得用、整网值得换，是三个判断。}
-\refa{§8.2–8.4，图 9、图 11、表 5；数字均为作者报告。}
-\end{frame}
-\parttag{02 / MPK}
-\begin{frame}{矩阵乘还没收尾，归约能不能先发第一块？}{What's the problem? / 张量并行推理里的一个等待}
-假设每张卡都把局部输出分成两片。为第 0 片做跨卡归约，不需要任何一张卡的第 1 片。\par\medskip
-\begin{center}
-\begin{tikzpicture}[x=1cm,y=1cm,box/.style={draw=sea,rounded corners,minimum width=2.6cm,minimum height=.59cm,font=\small},resultnode/.style={box,fill=sea!12}]
-\node[box] (a) at (1,1){卡 A / 片 0};\node[box] (b) at (1,0){卡 B / 片 0};
-\node[box] (c) at (5,1){卡 A / 片 1};\node[box] (d) at (5,0){卡 B / 片 1};
-\node[resultnode] (r) at (1,-1.25){归约 / 片 0};\node[resultnode] (s) at (5,-1.25){归约 / 片 1};
-\draw[->] (b)--(r);\draw[->] (d)--(s);\draw[->] (a.west) -- ++(-.25,0) |- (r.west);\draw[->] (c.east) -- ++(.25,0) |- (s.east);
-\node[anchor=west,text width=4.1cm,font=\small] at (7.05,0){箭头只连真正要读的数据。若在整次矩阵乘后设栅栏，左边就多等了右边。};
-\end{tikzpicture}
-\end{center}
-\refb{§1、§4；这是依赖示意，不是实测时间线。}
-\end{frame}
-\begin{frame}{合成一个大 kernel 只是容器，关键是里面怎么接力}{Related Works → Design and Implementation / 从算子边到数据依赖}
-\roww{CUDA Graphs}{减少主机反复提交的代价。若录制的仍是整矩阵乘接整归约，重放不会自动把这条边拆成两片。}
-\roww{MPK 编译器}{把算子拆成一个 SM 可执行的任务，按生产写区与消费读区是否相交连事件，形成 tGraph。前驱或后继集合相同的事件可以合并。}
-\roww{常驻运行时}{worker 完成任务后通知事件；前驱到齐，scheduler 才能放行后继。也可预先入队，由 worker 到点等事件。\key{入队不等于可读。}}
-\refb{§3–5，图 5 看建图，图 7–8 看执行。实验配置留出 4 个 SM 给调度。}
-\end{frame}
-\begin{frame}{把等待改粗，但不拆掉 megakernel，会怎样？}{Evaluation / 同一个系统里关闭重叠，比数 launch 更有说服力}
-\roww{对照怎么做}{Qwen3-1.7B，4 张 H100，张量并行。两组都用 MPK；对照组用一个事件让 collective 等前序计算整体完成。}
-\roww{图 13 的回答}{最大 batch 从 1 到 16，细粒度组的每轮延迟加速比约 \key{$1.1\times$}。两组都有大 kernel，差异不能只归因于少 launch。}
-\roww{放回整系统}{图 9 是离线批推理，输入 64、输出 1024 token。batch 1 对比 vLLM / SGLang 的端到端吞吐为 \key{$1.0$–$1.7\times$}；不是在线请求的尾延迟。}
-\refb{§6.2–6.3、§6.6；不要把两组实验的比值相乘。}
-\end{frame}
-\parttag{03 / 对着源码读}
-\begin{frame}{盯住 64 个特征：到底是谁在等谁？}{Code reading / 默认分支里的一条静态路径，不是论文的动态派发实验}
-\roww{生产者}{GLM dense MLP 把 64 个 gate 和对应的 64 个 up 放进同一片。GEMM 对这片写入部分和，再为\key{该片}的计数器加一。}
-\roww{消费者}{默认 $F=64$ 时，激活任务 0 等第 0 片计数达到阈值，再计算 $h_{0:64}=\mathrm{SiLU}(g_{0:64})\odot u_{0:64}$。它不读第 1 片。}
-\roww{反过来想}{若第 0 片还差一个 K 分片，第 1 片先齐也不能替它放行；若第 0 片先齐，静态队列何时轮到这个任务，才决定它何时真跑。}
-\vfill{\scriptsize\color{sea}上游 12b0502：dense\_mlp.py → scaled\_gemm\_tile.cuh → silu\_and\_mul.cuh；源码路径见同目录索引。}
-\end{frame}
-\begin{frame}{把两篇论文带回同一个问题}{Discussion / 什么是数学约束，什么是实现选的边界？}
-\roww{Mirage}{输入输出不变，换掉中间表达式和存储位置。检验：块矩阵乘展开后，能否回到原来的 $WX+B(AX)$？}
-\roww{MPK}{生产者必须写完消费者要读的那片，但不一定要写完整个张量。检验：给图中的每一条等待边，都找一个具体读区。}
-\bigskip
-\key{一起读的下一问}\par
-如果把激活任务从 64 个特征改成 128 个，它要等几片？少派发一个任务，与晚一点开工，哪边更值？前一问看代码；后一问要看时间线。
+\parttag{03 / 判断自动化的边界}
+\begin{frame}{判断“智能融合”，看改一条边以后产物怎么变}{Discussion / 三个可以分别核对的预测}
+\roww{改搜索空间}{不提供 concat-matmul 动作，这个 LoRA 配置就少了一条通向块拼接方案的路；不能据此断言其他搜索一定找不到等价图。}
+\roww{改使用次数}{给 ADD 的输出多接一个消费者。块内融合规则不再生成先前那条 ADD→SiLU 写回链，即使它们仍同属一个自定义 kernel。}
+\roww{改切分映射}{保持两层的数学完全不变，只把同维写端从 4 片改成 3 片。事件从两组变成一组；改变的是等待，而不是任务里的乘法。}
+\bigskip\key{读源码时分别找：谁提出候选，谁证明可以做，谁发射代码，谁测出值得做。}
 \end{frame}
 \end{document}

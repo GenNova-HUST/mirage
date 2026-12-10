@@ -11,4 +11,6 @@
 
 在仓库根目录执行 `python3 -B tests/python/test_static_twoshot_order.py`。上述版本在 CPU 上输出 `21 checks OK`，不需要编译 CUDA。关键反例：每张模拟 GPU 单独看都能执行，但调换一张卡上两个 reader 的顺序，two-shot 的跨卡等待就构成环；去掉对应的 two-shot 等待，这个反例不再被判成环。这是对**计划检查器**的观测，不是实卡死锁复现，更不是性能数据。
 
-现在可以直接沿[共读讲义第 10 页的源码索引](../../../../../docs/paper-reading/README.md)复查局部就绪：默认 64-feature SiLU 特例只轮询一个 128 列 gate/up 块的计数器；不要把“只等一个块”误读成“只等一个生产者”，K 分片都须到齐。用时间线检验实际重叠前，还要核对所选网格和 SM 队列次序。
+现在可以直接沿[静态路径的 SiLU 等待点](../../../../../include/mirage/static_megakernel/tasks/silu_and_mul.cuh)复查局部就绪：默认 64-feature SiLU 特例只轮询一个 128 列 gate/up 块的计数器；不要把“只等一个块”误读成“只等一个生产者”，K 分片都须到齐。用时间线检验实际重叠前，还要核对所选网格和 SM 队列次序。
+
+反查自动化边界时，从[编译器共读索引](../../../../../docs/paper-reading/README.md)分别进入候选图搜索、块内融合链、窗口依赖和具体任务注册器；不要从生成程序的形状反推哪些动作是自动发现的。
